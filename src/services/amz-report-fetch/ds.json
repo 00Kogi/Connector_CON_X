@@ -1,0 +1,34 @@
+{
+  "access": [
+    {
+      "role": "WRITER",
+      "specialGroup": "projectWriters"
+    },
+    {
+      "role": "OWNER",
+      "specialGroup": "projectOwners"
+    },
+    {
+      "role": "OWNER",
+      "userByEmail": "tomasz.kurzatkowski@lumineo.eu"
+    },
+    {
+      "role": "READER",
+      "specialGroup": "projectReaders"
+    }
+  ],
+  "creationTime": "1770121211580",
+  "datasetReference": {
+    "datasetId": "lumineo_raw_eu",
+    "projectId": "lumineo-data"
+  },
+  "etag": "FFWb7IRs7BLEtBV98a3+Vw==",
+  "id": "lumineo-data:lumineo_raw_eu",
+  "isCaseInsensitive": false,
+  "kind": "bigquery#dataset",
+  "lastModifiedTime": "1770121211580",
+  "location": "europe-central2",
+  "maxTimeTravelHours": "168",
+  "selfLink": "https://bigquery.googleapis.com/bigquery/v2/projects/lumineo-data/datasets/lumineo_raw_eu",
+  "type": "DEFAULT"
+}

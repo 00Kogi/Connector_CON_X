@@ -1,0 +1,125 @@
+import os
+import json
+import time
+import gzip
+import io
+import requests
+from datetime import datetime, timedelta
+from google.cloud import bigquery
+
+AMZ_API_BASE = "https://advertising-api-eu.amazon.com"
+
+LWA_CLIENT_ID = os.environ["AMZ_LWA_CLIENT_ID"]
+LWA_CLIENT_SECRET = os.environ["AMZ_LWA_CLIENT_SECRET"]
+LWA_REFRESH_TOKEN = os.environ["AMZ_LWA_REFRESH_TOKEN"]
+
+AMZ_PROFILE_ID = os.environ["AMZ_PROFILE_ID"]
+JOBS_TABLE = os.environ["JOBS_TABLE"]
+BQ_TABLE = os.environ["BQ_TABLE"]
+
+BQ_PROJECT = "lumineo-data"
+
+
+def bq_client():
+    return bigquery.Client(project=BQ_PROJECT)
+
+
+def get_access_token() -> str:
+    url = "https://api.amazon.com/auth/o2/token"
+    payload = {
+        "grant_type": "refresh_token",
+        "refresh_token": LWA_REFRESH_TOKEN,
+        "client_id": LWA_CLIENT_ID,
+        "client_secret": LWA_CLIENT_SECRET,
+    }
+    r = requests.post(url, data=payload, timeout=30)
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def get_latest_pending_report_id() -> str | None:
+    q = f"""
+    SELECT report_id
+    FROM `{JOBS_TABLE}`
+    WHERE status = 'PENDING'
+    ORDER BY created_at DESC
+    LIMIT 1
+    """
+    rows = list(bq_client().query(q).result())
+    if not rows:
+        return None
+    return rows[0]["report_id"]
+
+
+def update_job(report_id: str, status: str, detail: str | None = None, url: str | None = None):
+    # proste UPDATE (zakładam kolumny: status, updated_at, failure_reason, url)
+    # jeśli masz inne nazwy pól -> powiedz, poprawię 1:1
+    detail_sql = "NULL" if detail is None else f"'{detail.replace(\"'\", \"\\'\")}'"
+    url_sql = "NULL" if url is None else f"'{url.replace(\"'\", \"\\'\")}'"
+    q = f"""
+    UPDATE `{JOBS_TABLE}`
+    SET status = '{status}',
+        updated_at = CURRENT_TIMESTAMP(),
+        failure_reason = {detail_sql},
+        url = {url_sql}
+    WHERE report_id = '{report_id}'
+    """
+    bq_client().query(q).result()
+
+
+def check_report_once(token: str, report_id: str):
+    url = f"{AMZ_API_BASE}/reporting/reports/{report_id}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Amazon-Advertising-API-ClientId": LWA_CLIENT_ID,
+        "Amazon-Advertising-API-Scope": AMZ_PROFILE_ID,
+        "Accept": "application/vnd.getasyncreportresponse.v3+json",
+    }
+    r = requests.get(url, headers=headers, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+
+    status = data.get("status")
+    file_url = data.get("url") or data.get("location")
+    failure_reason = data.get("failureReason")
+
+    return status, file_url, failure_reason
+
+
+def download_and_load(file_url: str):
+    r = requests.get(file_url, timeout=60)
+    r.raise_for_status()
+
+    # format GZIP_JSON
+    with gzip.GzipFile(fileobj=io.BytesIO(r.content)) as f:
+        content = f.read()
+
+    rows = json.loads(content)
+    if not isinstance(rows, list):
+        raise ValueError("Expected list JSON after gunzip")
+
+    client = bq_client()
+    errors = client.insert_rows_json(BQ_TABLE, rows)
+    if errors:
+        raise RuntimeError(f"BQ insert errors: {errors}")
+
+
+def main(request):
+    token = get_access_token()
+
+    report_id = get_latest_pending_report_id()
+    if not report_id:
+        return (json.dumps({"ok": True, "status": "NO_PENDING"}), 200, {"Content-Type": "application/json"})
+
+    status, file_url, failure_reason = check_report_once(token, report_id)
+
+    if status != "SUCCESS":
+        # NIE CZEKAJ. Zapisz status i wyjdź 200.
+        update_job(report_id, status=status, detail=failure_reason, url=file_url)
+        return (json.dumps({"ok": True, "report_id": report_id, "status": status}), 200, {"Content-Type": "application/json"})
+
+    # SUCCESS -> pobierz, wrzuć do BQ, oznacz SUCCESS
+    download_and_load(file_url)
+    update_job(report_id, status="SUCCESS", detail=None, url=file_url)
+
+    return (json.dumps({"ok": True, "report_id": report_id, "status": "SUCCESS"}), 200, {"Content-Type": "application/json"})
