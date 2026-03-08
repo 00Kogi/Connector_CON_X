@@ -1,298 +1,342 @@
+# =============================================================================
+# amz-report-fetch | LUMINEO
+# VERSION: 1.5
+# CHANGES:
+#   1.0 - initial harvester
+#   1.1 - switched queue source: amz_report_job_events -> amz_report_jobs
+#   1.2 - removed pandas dependency
+#   1.3 - replaced source_format with autodetect=True
+#   1.4 - dodano alerty Google Chat
+#   1.5 - Pipeline Health Ledger: manifest_pipeline_status + daily summary
+# =============================================================================
 import traceback
 import os
-import re
 import json
-import uuid
-import time
 import gzip
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, date, timezone
+from collections import defaultdict
 
 from google.cloud import bigquery
+import functions_framework
 
-AMZ_API_BASE = "https://advertising-api-eu.amazon.com"
+PROJECT_ID     = os.environ.get("GCP_PROJECT", "lumineo-data")
+DATASET_RAW    = "lumineo_raw_eu"
+QUEUE_TABLE    = f"{PROJECT_ID}.{DATASET_RAW}.amz_report_jobs"
+PIPELINE_TABLE = f"{PROJECT_ID}.{DATASET_RAW}.manifest_pipeline_status"
+THRESH_TABLE   = f"{PROJECT_ID}.{DATASET_RAW}.cfg_pipeline_thresholds"
+AMZ_API_BASE   = "https://advertising-api-eu.amazon.com"
 
-PROFILE_ID = os.environ.get("AMZ_PROFILE_ID")  # required
-EVENTS_TABLE = os.environ.get("EVENTS_TABLE")  # required: dataset.table
-RAW_TABLE = os.environ.get("RAW_TABLE")        # required: dataset.table
+PROFILE_MARKET = {
+    "1266465452556315": "IT",
+    "1979904651102024": "ES",
+    "3179864037809756": "DE",
+    "3459772426148131": "PL",
+    "3631842292011240": "UK",
+    "4020606154024800": "FR",
+}
 
-# --- helpers ---
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
+DEDUP_KEYS = {
+    "spCampaigns":         "date,campaignId",
+    "spTargeting":         "date,campaignId,adGroupId,targetId",
+    "spSearchTerm":        "date,campaignId,adGroupId,keywordId,searchTerm",
+    "spAdvertisedProduct": "date,campaignId,adGroupId,asin",
+}
 
-def bq_client():
-    return bigquery.Client()
+client_bq    = bigquery.Client(location="europe-central2")
+CHAT_WEBHOOK = os.environ.get("CHAT_WEBHOOK", "")
 
-def bq_log_event(event_type: str, job_id: str, report_id: str, status: str | None = None,
-                 detail: str | None = None, url: str | None = None, start_date: str | None = None,
-                 end_date: str | None = None, source: str = "amz-report-fetch"):
-    """
-    Append-only event log (no UPDATE/DELETE => no streaming buffer problem).
-    """
-    row = {
-        "ts": now_iso(),
-        "report_id": report_id,
-        "event": event_type,  # POLL | COMPLETED | FAILED | STILL_PENDING | SKIPPED_ALREADY_LOADED
-        "url": url,
-        "detail": f"job_id={job_id} status={status} startDate={start_date} endDate={end_date} profile_id={PROFILE_ID} source={source} | {detail or ''}",
-    }
-    errors = bq_client().insert_rows_json(EVENTS_TABLE, [row])
-    if errors:
-        print("BQ insert event errors:", errors)
+
+def notify(text: str):
+    if not CHAT_WEBHOOK:
+        return
+    try:
+        requests.post(CHAT_WEBHOOK, json={"text": text}, timeout=10)
+    except Exception as e:
+        print(f"LUMINEO CHAT ERROR: {e}")
+
 
 def get_token():
-    url = "https://api.amazon.com/auth/o2/token"
-    body = {
-        "grant_type": "refresh_token",
-        "refresh_token": os.environ["AMZ_LWA_REFRESH_TOKEN"],
-        "client_id": os.environ["AMZ_LWA_CLIENT_ID"],
-        "client_secret": os.environ["AMZ_LWA_CLIENT_SECRET"],
-    }
-    r = requests.post(url, data=body, timeout=30)
+    r = requests.post("https://api.amazon.com/auth/o2/token", data={
+        "grant_type":    "refresh_token",
+        "refresh_token": os.environ["AMZ_LWA_REFRESH_TOKEN"].strip(),
+        "client_id":     os.environ["AMZ_LWA_CLIENT_ID"].strip(),
+        "client_secret": os.environ["AMZ_LWA_CLIENT_SECRET"].strip(),
+    }, timeout=30)
     r.raise_for_status()
     return r.json()["access_token"]
 
-def amz_headers(token: str):
-    return {
-        "Authorization": f"Bearer {token}",
-        "Amazon-Advertising-API-ClientId": os.environ["AMZ_LWA_CLIENT_ID"],
-        "Amazon-Advertising-API-Scope": PROFILE_ID,
-        "Accept": "application/json",
-    }
 
-def amz_get_report(token: str, report_id: str):
-    r = requests.get(f"{AMZ_API_BASE}/reporting/reports/{report_id}",
-                     headers=amz_headers(token), timeout=30)
-    r.raise_for_status()
-    return r.json()
-
-def download_report(url: str) -> bytes:
-    # url is pre-signed s3 url
-    r = requests.get(url, timeout=60)
-    r.raise_for_status()
-    return r.content
-
-def parse_gzip_json_bytes(gz_bytes: bytes):
-    # Amazon returns .json.gz (gzip compressed)
-    data = gzip.decompress(gz_bytes)
-    txt = data.decode("utf-8")
-    # It may be JSON array or NDJSON; handle both
-    txt_stripped = txt.lstrip()
-    if txt_stripped.startswith("["):
-        return json.loads(txt)
-    # NDJSON
-    out = []
-    for line in txt.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        out.append(json.loads(line))
-    return out
+def parse_gzip_json(gz_bytes: bytes) -> list:
+    data = gzip.decompress(gz_bytes).decode("utf-8").lstrip()
+    if data.startswith("["):
+        return json.loads(data)
+    return [json.loads(line) for line in data.splitlines() if line.strip()]
 
 
-def get_profile_id_for_report(report_id: str) -> int | None:
-    """Resolve profileId from amz_report_job_events (detail contains profile_id=...)."""
-    client = bq_client()
-    q = """
-    SELECT detail
-    FROM `lumineo_raw_eu.amz_report_job_events`
-    WHERE report_id = @rid AND event = 'CREATED'
-    ORDER BY ts DESC
-    LIMIT 1
-    """
-    cfg = bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter("rid", "STRING", report_id)]
-    )
-    rows = list(client.query(q, job_config=cfg).result())
-    if not rows:
-        return None
-    detail = rows[0]["detail"] or ""
-    m = re.search(r'profile_id=(\d+)', detail)
-    return int(m.group(1)) if m else None
+def update_queue(job_id: str, status: str, url: str = None, failure_reason: str = None):
+    url_clause  = f", url = '{url[:500]}'" if url else ""
+    fail_clause = f", failure_reason = '{str(failure_reason)[:500]}'" if failure_reason else ""
+    client_bq.query(f"""
+        UPDATE `{QUEUE_TABLE}`
+        SET status = '{status}', updated_at = CURRENT_TIMESTAMP()
+            {url_clause}{fail_clause}
+        WHERE job_id = '{job_id}'
+    """).result()
 
-def bq_load_rows(rows: list[dict]):
-    """
-    Load JSON rows into RAW_TABLE via load_table_from_json.
-    Assumes RAW_TABLE schema already exists (as you have).
-    """
-    client = bq_client()
-    job_config = bigquery.LoadJobConfig(
-        source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
-        write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-        ignore_unknown_values=True,
-    )
 
-    # bigquery wants NDJSON for load_table_from_file; easiest: use load_table_from_json
-    load_job = client.load_table_from_json(rows, RAW_TABLE, job_config=job_config)
-    load_job.result()
+def get_threshold(profile_id: str, report_type: str) -> int:
+    try:
+        rows = list(client_bq.query(f"""
+            SELECT min_rows FROM `{THRESH_TABLE}`
+            WHERE profile_id = '{profile_id}' AND report_type = '{report_type}'
+            LIMIT 1
+        """).result())
+        return int(rows[0]["min_rows"]) if rows else 0
+    except Exception:
+        return 0
 
+
+def dedup_rows(rows: list, report_type: str) -> tuple:
+    keys_def = DEDUP_KEYS.get(report_type, "")
+    if not keys_def:
+        n = len(rows)
+        return rows, n, n, 0
+    key_fields = [k.strip() for k in keys_def.split(",")]
+    seen, deduped = set(), []
+    for r in rows:
+        key = tuple(str(r.get(f, "")) for f in key_fields)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(r)
+    before = len(rows)
+    after  = len(deduped)
+    return deduped, before, after, before - after
+
+
+def log_pipeline(report_date, profile_id, report_type,
+                 raw_rows, ingest_status,
+                 dedup_before, dedup_after, dedup_removed,
+                 threshold_min, threshold_ok):
+    market   = PROFILE_MARKET.get(profile_id, "UNKNOWN")
+    dedup_key = DEDUP_KEYS.get(report_type, "")
+    tok      = "true" if threshold_ok else "false"
+    try:
+        client_bq.query(f"""
+            INSERT INTO `{PIPELINE_TABLE}`
+            (report_date, market, profile_id, report_type,
+             raw_rows_ingested, ingest_status, ingest_at,
+             dedup_rows_before, dedup_rows_after, dedup_removed, dedup_keys,
+             mart_status, mart_rows, mart_check_at,
+             threshold_min, threshold_ok,
+             consecutive_ok_days, agent_decisions, agent_status, updated_at)
+            VALUES (
+                DATE('{report_date}'), '{market}', '{profile_id}', '{report_type}',
+                {raw_rows}, '{ingest_status}', CURRENT_TIMESTAMP(),
+                {dedup_before}, {dedup_after}, {dedup_removed}, '{dedup_key}',
+                'SKIPPED', 0, NULL,
+                {threshold_min}, {tok},
+                0, 0, 'SKIPPED', CURRENT_TIMESTAMP()
+            )
+        """).result()
+    except Exception as e:
+        print(f"LUMINEO WARN: manifest insert failed: {e}")
+
+
+def update_streak(report_date: str):
+    try:
+        client_bq.query(f"""
+            UPDATE `{PIPELINE_TABLE}` t
+            SET consecutive_ok_days = (
+                SELECT COUNT(DISTINCT h.report_date)
+                FROM `{PIPELINE_TABLE}` h
+                WHERE h.profile_id  = t.profile_id
+                  AND h.report_type = t.report_type
+                  AND h.threshold_ok = true
+                  AND h.report_date BETWEEN DATE_SUB(DATE('{report_date}'), INTERVAL 30 DAY)
+                                        AND DATE('{report_date}')
+            ),
+            updated_at = CURRENT_TIMESTAMP()
+            WHERE report_date = DATE('{report_date}')
+        """).result()
+    except Exception as e:
+        print(f"LUMINEO WARN: streak update failed: {e}")
+
+
+def check_and_send_daily_summary(report_date: str):
+    try:
+        pending = list(client_bq.query(f"""
+            SELECT COUNT(*) as cnt FROM `{QUEUE_TABLE}`
+            WHERE DATE(created_at) = '{report_date}' AND status = 'PENDING'
+        """).result())
+        if pending[0]["cnt"] > 0:
+            return
+
+        rows = list(client_bq.query(f"""
+            SELECT market, report_type, dedup_rows_after as row_count,
+                   dedup_removed, ingest_status, threshold_ok, consecutive_ok_days
+            FROM `{PIPELINE_TABLE}`
+            WHERE report_date = DATE('{report_date}')
+            ORDER BY market, report_type
+        """).result())
+        if not rows:
+            return
+
+        by_market = defaultdict(list)
+        for r in rows:
+            by_market[r["market"]].append(r)
+
+        failed    = list(client_bq.query(f"SELECT COUNT(*) as cnt FROM `{QUEUE_TABLE}` WHERE DATE(created_at)='{report_date}' AND status='FAILED'").result())[0]["cnt"]
+        completed = list(client_bq.query(f"SELECT COUNT(*) as cnt FROM `{QUEUE_TABLE}` WHERE DATE(created_at)='{report_date}' AND status='COMPLETED'").result())[0]["cnt"]
+
+        lines = [f"*AMZ Pipeline — {report_date}*", ""]
+        all_ok = True
+        for market in sorted(by_market.keys()):
+            mrows  = by_market[market]
+            mok    = all(r["threshold_ok"] for r in mrows)
+            if not mok:
+                all_ok = False
+            streak = mrows[0]["consecutive_ok_days"] if mrows else 0
+            lines.append(f"{"✅" if mok else "⚠️"} *{market}* | streak: {streak} dni")
+            for r in mrows:
+                dup  = f" (-{r['dedup_removed']} dup)" if r["dedup_removed"] > 0 else ""
+                icon = "✅" if r["threshold_ok"] else "❌"
+                lines.append(f"  `{r['report_type']}` {icon} {r['row_count']} rows{dup} [{r['ingest_status']}]")
+            lines.append("")
+
+        overall = "✅ ALL OK" if (all_ok and failed == 0) else "⚠️ SPRAWDZ BLEDY"
+        lines.append(f"{overall} | Jobs: {completed} completed, {failed} failed")
+        notify("\n".join(lines))
+        print(f"LUMINEO DAILY SUMMARY SENT: {report_date}")
+    except Exception as e:
+        print(f"LUMINEO WARN: daily summary error: {e}")
+
+
+@functions_framework.http
 def main(request):
     try:
-        # DEBUG: return exception text on 500 (temporary)
-        # required env guard (crash early with readable message)
-        missing = [k for k, v in {
-            "AMZ_PROFILE_ID": PROFILE_ID,
-            "EVENTS_TABLE": EVENTS_TABLE,
-            "RAW_TABLE": RAW_TABLE,
-            "AMZ_LWA_CLIENT_ID": os.environ.get("AMZ_LWA_CLIENT_ID"),
-            "AMZ_LWA_CLIENT_SECRET": os.environ.get("AMZ_LWA_CLIENT_SECRET"),
-            "AMZ_LWA_REFRESH_TOKEN": os.environ.get("AMZ_LWA_REFRESH_TOKEN"),
-        }.items() if not v]
-        if missing:
-            return (f"Missing env vars: {', '.join(missing)}", 500)
-
-        report_id = request.args.get("reportId")
-        job_id = request.args.get("jobId") or uuid.uuid4().hex
-        start_date = request.args.get("startDate")
-        end_date = request.args.get("endDate")
-
-        
-        if not report_id:
-            # batch mode: pick up to 3 CREATED reports that are not COMPLETED yet
-            client = bq_client()
-            q = """
-            WITH created AS (
-              SELECT report_id, MAX(ts) AS ts
-              FROM `lumineo_raw_eu.amz_report_job_events`
-              WHERE event = 'CREATED'
-              GROUP BY report_id
-            ),
-            completed AS (
-              SELECT DISTINCT report_id
-              FROM `lumineo_raw_eu.amz_report_job_events`
-              WHERE event = 'COMPLETED'
-            )
-            SELECT c.report_id
-            FROM created c
-            LEFT JOIN completed d USING(report_id)
-            WHERE d.report_id IS NULL
-            ORDER BY c.ts
-            LIMIT 3
-            """
-            pending_ids = [r["report_id"] for r in client.query(q).result()]
-            if not pending_ids:
-                return (json.dumps({"ok": True, "result": "NO_PENDING"}), 200, {"Content-Type": "application/json"})
-
-            results = []
-            for rid in pending_ids:
-                # batch idempotency guard: skip if already COMPLETED for this report_id
-                q_done = """SELECT 1 FROM `lumineo_raw_eu.amz_report_job_events`
-                            WHERE report_id=@rid AND event='COMPLETED' LIMIT 1"""
-                cfg_done = bigquery.QueryJobConfig(
-                    query_parameters=[bigquery.ScalarQueryParameter("rid", "STRING", rid)]
-                )
-                if list(client.query(q_done, job_config=cfg_done).result()):
-                    bq_log_event(event_type="SKIPPED_ALREADY_LOADED", job_id=uuid.uuid4().hex, report_id=rid,
-                                 status="COMPLETED", detail="already completed; batch skip", url=None,
-                                 start_date=start_date, end_date=end_date)
-                    results.append({"report_id": rid, "result": "SKIPPED_ALREADY_LOADED"})
-                    continue
-
-                token = get_token()
-                info = amz_get_report(token, rid)
-                status = info.get("status")
-                url = info.get("url")
-
-                if status != "COMPLETED":
-                    bq_log_event(event_type="STILL_PENDING", job_id=uuid.uuid4().hex, report_id=rid,
-                                 status=status, detail="still pending", url=url,
-                                 start_date=start_date, end_date=end_date)
-                    results.append({"report_id": rid, "result": "STILL_PENDING", "status": status})
-                    continue
-
-                if not url:
-                    bq_log_event(event_type="FAILED", job_id=uuid.uuid4().hex, report_id=rid,
-                                 status="COMPLETED", detail="COMPLETED but url is null", url=None,
-                                 start_date=start_date, end_date=end_date)
-                    results.append({"report_id": rid, "result": "FAILED", "detail": "url is null"})
-                    continue
-
-                gz_bytes = download_report(url)
-                rows = parse_gzip_json_bytes(gz_bytes)
-
-                # FIX: always coerce attributedSalesSameSku7d -> attributedSalesSameSku7d_f (FLOAT)
-                # and drop original field to avoid INT cast failures in BQ load jobs.
-                for r in rows:
-                    if "attributedSalesSameSku7d" in r and r["attributedSalesSameSku7d"] is not None:
-                        try:
-                            r["attributedSalesSameSku7d_f"] = float(r["attributedSalesSameSku7d"])
-                        except Exception:
-                            r["attributedSalesSameSku7d_f"] = None
-                        del r["attributedSalesSameSku7d"]
-
-                # ENRICH: attach report_id + profileId to every row (for market join)
-                pid = get_profile_id_for_report(rid)
-                for r in rows:
-                    r["report_id"] = rid
-                    r["profileId"] = pid
-                bq_load_rows(rows)
-
-                bq_log_event(event_type="COMPLETED", job_id=uuid.uuid4().hex, report_id=rid,
-                             status="COMPLETED", detail=f"loaded_rows={len(rows)}", url=url,
-                             start_date=start_date, end_date=end_date)
-                results.append({"report_id": rid, "result": "COMPLETED", "rows": len(rows)})
-
-            return (json.dumps({"ok": True, "result": "BATCH", "processed": results}), 200, {"Content-Type": "application/json"})
         token = get_token()
 
-        info = amz_get_report(token, report_id)
-        status = info.get("status")
-        url = info.get("url")
+        rows_bq = list(client_bq.query(f"""
+            SELECT job_id, report_id, profile_id, report_type, start_date
+            FROM `{QUEUE_TABLE}`
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+            LIMIT 10
+        """).result())
 
-        if status != "COMPLETED":
-            bq_log_event(
-                event_type="STILL_PENDING",
-                job_id=job_id,
-                report_id=report_id,
-                status=status,
-                detail="still pending",
-                url=url,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            return (json.dumps({"ok": True, "report_id": report_id, "job_id": job_id, "result": "STILL_PENDING", "status": status}), 200, {"Content-Type": "application/json"})
+        if not rows_bq:
+            return json.dumps({"ok": True, "result": "NO_PENDING"}), 200
 
-        # COMPLETED
-        if not url:
-            bq_log_event(
-                event_type="FAILED",
-                job_id=job_id,
-                report_id=report_id,
-                status=status,
-                detail="COMPLETED but url is null",
-                url=None,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            return (json.dumps({"ok": False, "report_id": report_id, "job_id": job_id, "result": "FAILED", "detail": "url is null"}), 500, {"Content-Type": "application/json"})
+        print(f"LUMINEO FETCH: {len(rows_bq)} jobow PENDING")
+        completed, still_pending, errors = 0, 0, []
 
-        gz_bytes = download_report(url)
-        rows = parse_gzip_json_bytes(gz_bytes)
+        for job in rows_bq:
+            job_id      = str(job["job_id"])
+            rep_id      = str(job["report_id"])
+            profile_id  = str(job["profile_id"])
+            report_type = str(job["report_type"])
+            start_date  = str(job["start_date"]) if job["start_date"] else str(date.today())
 
-        # enrich optional metadata if you want
-        # (leave as-is; RAW table schema must accept these fields if you add them)
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Amazon-Advertising-API-ClientId": os.environ["AMZ_LWA_CLIENT_ID"].strip(),
+                "Amazon-Advertising-API-Scope":    profile_id,
+                "Accept": "application/json",
+            }
 
-        # ENRICH: attach report_id + profileId to every row (for market join)
-        pid = get_profile_id_for_report(rid)
-        for r in rows:
-            r["report_id"] = rid
-            r["profileId"] = pid
-        bq_load_rows(rows)
+            try:
+                res = requests.get(f"{AMZ_API_BASE}/reporting/reports/{rep_id}",
+                                   headers=headers, timeout=30)
+                if res.status_code != 200:
+                    msg = f"AMZ {res.status_code} [{rep_id}]: {res.text[:200]}"
+                    print(f"LUMINEO WARN: {msg}")
+                    errors.append(msg)
+                    continue
 
-        bq_log_event(
-            event_type="COMPLETED",
-            job_id=job_id,
-            report_id=report_id,
-            status="COMPLETED",
-            detail=f"loaded_rows={len(rows)}",
-            url=url,
-            start_date=start_date,
-            end_date=end_date,
-        )
+                info   = res.json()
+                status = info.get("status", "UNKNOWN")
+                dl_url = info.get("url")
 
-        return (json.dumps({"ok": True, "report_id": report_id, "job_id": job_id, "result": "COMPLETED", "rows": len(rows)}), 200, {"Content-Type": "application/json"})
+                if status.upper() == "COMPLETED":
+                    if not dl_url:
+                        update_queue(job_id, "FAILED", failure_reason="COMPLETED but url is null")
+                        errors.append(f"No URL for {rep_id}")
+                        continue
+
+                    gz_bytes = requests.get(dl_url, timeout=60).content
+                    raw_rows = parse_gzip_json(gz_bytes)
+                    threshold_min = get_threshold(profile_id, report_type)
+
+                    if not raw_rows:
+                        print(f"LUMINEO SKIP: {report_type} | {rep_id} | empty report")
+                        update_queue(job_id, "COMPLETED", url=dl_url)
+                        completed += 1
+                        log_pipeline(start_date, profile_id, report_type,
+                                     0, "EMPTY", 0, 0, 0,
+                                     threshold_min, threshold_min == 0)
+                        continue
+
+                    rows, dedup_before, dedup_after, dedup_removed = dedup_rows(raw_rows, report_type)
+                    if dedup_removed > 0:
+                        print(f"LUMINEO DEDUP: {report_type} | removed {dedup_removed} duplicates")
+
+                    for r in rows:
+                        r["l_report_id"]   = rep_id
+                        r["l_profile_id"]  = profile_id
+                        r["l_report_type"] = report_type
+                        r["l_ingested_at"] = datetime.now(timezone.utc).isoformat()
+
+                    target_table = f"{PROJECT_ID}.{DATASET_RAW}.amz_ads_{report_type}_raw_eu"
+                    load_job = client_bq.load_table_from_json(
+                        rows, target_table,
+                        job_config=bigquery.LoadJobConfig(
+                            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                            ignore_unknown_values=True,
+                            autodetect=False,
+                            schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION],
+                        )
+                    )
+                    load_job.result()
+                    update_queue(job_id, "COMPLETED", url=dl_url)
+                    completed += 1
+                    print(f"LUMINEO SUCCESS: {report_type} | {len(rows)} rows -> {target_table}")
+
+                    threshold_ok = dedup_after >= threshold_min
+                    log_pipeline(start_date, profile_id, report_type,
+                                 dedup_after, "OK",
+                                 dedup_before, dedup_after, dedup_removed,
+                                 threshold_min, threshold_ok)
+
+                elif status.upper() in ("PENDING", "PROCESSING"):
+                    still_pending += 1
+                    print(f"LUMINEO WAIT: {report_type} | {rep_id} | {status}")
+                else:
+                    failure_reason = info.get("statusDetails", status)
+                    update_queue(job_id, "FAILED", failure_reason=failure_reason)
+                    errors.append(f"AMZ FAILED [{rep_id}]: {failure_reason}")
+
+            except Exception as e_inner:
+                msg = f"Exception [{rep_id}]: {str(e_inner)}"
+                print(f"LUMINEO ERROR: {msg}")
+                errors.append(msg)
+
+        today_str = str(date.today())
+        if completed > 0:
+            update_streak(today_str)
+            check_and_send_daily_summary(today_str)
+
+        result = {"ok": True, "completed": completed,
+                  "still_pending": still_pending, "errors": errors}
+        print(f"LUMINEO FETCH DONE: {result}")
+
+        if errors:
+            notify(f"⚠️ *AMZ Fetch*\nCompleted: {completed} | Pending: {still_pending}\n"
+                   f"Errors ({len(errors)}):\n" + "\n".join(f"• {e}" for e in errors[:5]))
+
+        return json.dumps(result), 200
 
     except Exception as e:
         tb = traceback.format_exc()
-        print(tb)
-        return (tb, 500)
+        print(f"LUMINEO FATAL: {tb}")
+        return json.dumps({"ok": False, "error": str(e), "trace": tb}), 500
