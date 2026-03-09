@@ -286,6 +286,7 @@ def main(request):
                         r["l_profile_id"]  = profile_id
                         r["l_report_type"] = report_type
                         r["l_ingested_at"] = datetime.now(timezone.utc).isoformat()
+                        r["l_report_date"] = r.get("date", "")
 
                     target_table = f"{PROJECT_ID}.{DATASET_RAW}.amz_ads_{report_type}_raw_eu"
                     load_job = client_bq.load_table_from_json(
